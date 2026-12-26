@@ -51,7 +51,8 @@ class OrganizeTest(unittest.TestCase):
         return path
 
     def cli(self, *args):
-        return subprocess.run([sys.executable, str(SCRIPT), str(self.src), str(self.dst), *args],
+        # 시험 환경에는 인텔 그래픽이 없으므로 따로 지정하지 않으면 cpu 로 압축한다
+        return subprocess.run([sys.executable, str(SCRIPT), str(self.src), str(self.dst), "--encoder", "cpu", *args],
                               capture_output=True, text=True, encoding="utf-8",
                               env={**os.environ, "PYTHONIOENCODING": "utf-8"})
 
@@ -127,7 +128,7 @@ class OrganizeTest(unittest.TestCase):
         """정리할 틈 없이 강제 종료돼도 불완전한 파일이 완성본 이름을 갖지 않는다."""
         self.video("GX010001.MP4", 20, size="1280x720")
         kw = {} if os.name == "nt" else {"start_new_session": True}
-        p = subprocess.Popen([sys.executable, str(SCRIPT), str(self.src), str(self.dst), "--run"],
+        p = subprocess.Popen([sys.executable, str(SCRIPT), str(self.src), str(self.dst), "--run", "--encoder", "cpu"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              env={**os.environ, "PYTHONIOENCODING": "utf-8"}, **kw)
         deadline = time.time() + 60
@@ -201,6 +202,75 @@ class OrganizeTest(unittest.TestCase):
         self.assertIn("2026-05-01_083000_0001", self.cli("--tz", "+5:30").stdout)
         self.assertIn("2026-04-30_233000_0001", self.cli("--tz=-3:30").stdout)
         self.assertNotEqual(self.cli("--tz", "서울").returncode, 0)
+
+    def add_gps(self, path):
+        """자막 트랙을 넣고 이름표를 바꿔 GoPro 의 gpmd 트랙처럼 보이게 한다."""
+        srt, out = self.tmp / "gps.srt", self.tmp / "gps.mp4"
+        srt.write_text("1\n00:00:00,000 --> 00:00:00,900\nGPS\n")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(path), "-i", str(srt), "-map", "0", "-map", "1", "-map_metadata", "0",
+                        "-c", "copy", "-c:s", "mov_text", str(out)], check=True)
+        path.write_bytes(out.read_bytes().replace(b"tx3g", b"gpmd").replace(b"sbtl", b"meta"))
+        self.assertIsNotNone(g.gps_track(path))
+
+    def test_keeps_gps_and_creation_time(self):
+        for name in ("GX010001.MP4", "GX020001.MP4", "GX010002.MP4"):
+            self.add_gps(self.video(name))
+        r = self.cli("--run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        results = self.outputs("02_합침") + self.outputs("03_압축")
+        self.assertEqual(len(results), 3)
+        for p in results:
+            self.assertIsNotNone(g.gps_track(p), p)
+            self.assertEqual(g.creation_time(p, g.timezone.utc).isoformat(), "2026-05-01T03:00:00+00:00", p)
+
+    def test_no_originals_makes_only_compressed(self):
+        self.video("GX010001.MP4", 1)
+        self.video("GX020001.MP4", 2)
+        self.video("GX010002.MP4", 1)
+        before = snapshot(self.src)
+        for _ in range(2):  # 다시 실행하면 건너뛴다
+            r = self.cli("--run", "--no-originals")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("ffmpeg", r.stdout)
+        self.assertEqual(names(self.dst), ["2026-05-01_030000_0001_hevc.mp4", "2026-05-01_030000_0002_hevc.mp4"])
+        self.assertAlmostEqual(g.duration(self.outputs("03_압축")[0]), 3, delta=0.3)
+        self.assertEqual(snapshot(self.src), before)
+
+    def test_stops_when_memory_is_low(self):
+        self.video("GX010001.MP4", 20, size="1280x720")
+        started, real = [], subprocess.Popen
+
+        def popen(cmd, **kw):
+            p = real(cmd, **kw)
+            started.append(p)
+            return p
+
+        with mock.patch.object(g, "free_memory", lambda: 500 * 1024 ** 2), \
+                mock.patch.object(g.subprocess, "Popen", popen), self.assertRaises(g.LowMemory):
+            self.call("--encoder", "cpu", "--no-originals")
+        self.assertIsNotNone(started[-1].returncode)
+        self.assertEqual(names(self.dst), [])
+
+    def test_free_memory_is_readable(self):
+        free = g.free_memory()
+        if os.name == "nt" or sys.platform == "linux":
+            self.assertGreater(free, 0)
+
+    def test_qsv_command(self):
+        """그래픽 칩 없이도 확인할 수 있도록 넘기는 옵션만 본다."""
+        a = mock.Mock(encoder="qsv", height=None, bitrate=40)
+        text = " ".join(g.compress_args(a))
+        for part in ("min(2160,ih)", "format=p010le", "-c:v hevc_qsv", "-b:v 40M", "-maxrate 60M",
+                     "-bufsize 80M", "-c:a copy"):
+            self.assertIn(part, text)
+
+    def test_qsv_unavailable_stops_before_work(self):
+        self.video("GX010001.MP4")
+        with mock.patch.object(g.subprocess, "run", return_value=mock.Mock(returncode=1)), \
+                self.assertRaises(SystemExit) as e:
+            self.call()
+        self.assertIn("--encoder cpu", str(e.exception))
+        self.assertFalse(self.dst.exists())
 
     def test_existing_broken_output_is_reported_not_overwritten(self):
         self.video("GX010001.MP4")
