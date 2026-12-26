@@ -5,6 +5,7 @@
   python gopro_organize.py <원본폴더> <출력폴더>             # 미리보기(아무것도 안 함)
   python gopro_organize.py <원본폴더> <출력폴더> --run       # 실제 실행
   python gopro_organize.py <원본폴더> <출력폴더> --run --crf 26 --height 1080
+  python gopro_organize.py <원본폴더> <출력폴더> --run --tz +2   # 촬영지 시간대(UTC+2)로 날짜 분류
 
 필요: Python 3, ffmpeg (ffprobe 포함) 이 PATH 에 설치되어 있어야 함.
 원본 폴더는 읽기만 하고 절대 수정/삭제하지 않습니다.
@@ -14,7 +15,7 @@
 
 결과 구조:
   <출력폴더>/YYYY-MM-DD/01_원본/   카메라 파일 그대로 복사
-  <출력폴더>/YYYY-MM-DD/02_합침/   챕터를 이은 파일 (재인코딩 없음)
+  <출력폴더>/YYYY-MM-DD/02_합침/   챕터를 이은 파일 (재인코딩 없음, 챕터가 2개 이상일 때만)
   <출력폴더>/YYYY-MM-DD/03_압축/   HEVC 재압축본
 """
 import argparse
@@ -25,7 +26,7 @@ import shutil
 import subprocess
 import sys
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # HERO11: GX + 챕터 2자리 + 파일번호 4자리 (예: GX010123.MP4, GX020123.MP4)
@@ -37,18 +38,27 @@ def need(tool):
         sys.exit(f"[오류] {tool} 을(를) 찾을 수 없습니다. ffmpeg 를 설치하세요.")
 
 
-def creation_time(path):
-    """ffprobe 의 creation_time, 없으면 파일 수정시각."""
+def parse_tz(text):
+    """'+2', '+5:30', '-3' 같은 UTC 와의 시차를 읽는다."""
+    m = re.fullmatch(r"([+-]?)(\d{1,2})(?::([0-5]\d))?", text)
+    if not m or int(m.group(2)) > 14:
+        raise argparse.ArgumentTypeError(f"시차는 +2, +5:30, -3 처럼 쓰세요: {text}")
+    offset = timedelta(hours=int(m.group(2)), minutes=int(m.group(3) or 0))
+    return timezone(-offset if m.group(1) == "-" else offset)
+
+
+def creation_time(path, tz=None):
+    """촬영 시각. ffprobe 의 creation_time(UTC), 없으면 파일 수정시각. tz 가 없으면 컴퓨터의 시간대."""
     try:
         out = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries", "format_tags=creation_time",
              "-of", "default=nw=1:nk=1", str(path)],
             capture_output=True, text=True, check=True).stdout.strip()
         if out:
-            return datetime.fromisoformat(out.replace("Z", "+00:00")).astimezone().replace(tzinfo=None)
+            return datetime.fromisoformat(out.replace("Z", "+00:00")).astimezone(tz)
     except Exception:
         pass
-    return datetime.fromtimestamp(path.stat().st_mtime)
+    return datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).astimezone(tz)
 
 
 def run(cmd):
@@ -150,9 +160,6 @@ def pick_targets(files, d_orig, planned):
 
 def merge(copied, merged, expected):
     """챕터 합치기 (재인코딩 없음, 영상+음성만)."""
-    if len(copied) == 1:
-        write_safely(merged, lambda tmp: shutil.copy2(copied[0], tmp), expected)
-        return
     lst = merged.with_name(f"{merged.stem}.part.txt")
     try:
         # concat 목록에서는 경로 안의 작은따옴표를 따옴표 밖에서 따로 이스케이프해야 한다
@@ -165,15 +172,15 @@ def merge(copied, merged, expected):
         lst.unlink(missing_ok=True)
 
 
-def compress(merged, comp, expected, crf, height):
+def compress(whole, comp, expected, crf, height):
     """HEVC 재압축."""
-    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-stats", "-i", str(merged),
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-stats", "-i", str(whole),
            "-c:v", "libx265", "-crf", str(crf), "-preset", "medium", "-tag:v", "hvc1"]
     if height:
         cmd += ["-vf", f"scale=-2:'min({height},ih)'"]
     cmd += ["-c:a", "aac", "-b:a", "128k"]
     write_safely(comp, lambda tmp: run(cmd + [str(tmp)]), expected)
-    print(f"   압축: {merged.stat().st_size/1e9:.2f} GB -> {comp.stat().st_size/1e9:.2f} GB")
+    print(f"   압축: {whole.stat().st_size/1e9:.2f} GB -> {comp.stat().st_size/1e9:.2f} GB")
 
 
 def process(files, targets, merged, comp, a):
@@ -190,9 +197,12 @@ def process(files, targets, merged, comp, a):
     expected = sum(lengths)
 
     # 2) 합치기, 3) 압축. 이미 있는 결과도 길이를 확인하고, 다르면 덮어쓰지 않고 알린다
-    steps = [(merged, lambda: merge(targets, merged, expected))]
+    steps = []
+    if len(targets) > 1:
+        steps.append((merged, lambda: merge(targets, merged, expected)))
+    whole = merged if len(targets) > 1 else targets[0]  # 챕터가 1개면 똑같은 사본을 또 만들지 않는다
     if not a.no_compress:
-        steps.append((comp, lambda: compress(merged, comp, expected, a.crf, a.height)))
+        steps.append((comp, lambda: compress(whole, comp, expected, a.crf, a.height)))
     for out, make in steps:
         if not out.exists():
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -210,6 +220,8 @@ def main():
     ap.add_argument("--crf", type=int, default=24, help="압축 품질 (낮을수록 고화질/큰 용량, 기본 24)")
     ap.add_argument("--height", type=int, default=0, help="세로 해상도 제한 (예: 1080). 기본: 원본 유지")
     ap.add_argument("--no-compress", action="store_true", help="합치기까지만 하고 압축은 생략")
+    ap.add_argument("--tz", type=parse_tz, metavar="시차",
+                    help="촬영지 시간대 (예: +2, +5:30). 음수는 --tz=-3 처럼. 기본: 컴퓨터의 시간대")
     a = ap.parse_args()
 
     need("ffmpeg"); need("ffprobe")
@@ -234,7 +246,7 @@ def main():
     print(f"영상 {len(groups)}개 촬영분 발견 ({'실행' if a.run else '미리보기'} 모드)\n")
     for (prefix, num), chapters in groups:
         files = [p for _, p in chapters]
-        t = creation_time(files[0])
+        t = creation_time(files[0], a.tz)
         day = t.strftime("%Y-%m-%d")
         base = a.dst / day
         suffix, targets = pick_targets(files, base / "01_원본", planned)
@@ -247,7 +259,9 @@ def main():
             print(f"   [이름 충돌] 내용이 다른 같은 이름의 파일이 있어 {targets[0].name} 처럼 따로 저장합니다.")
 
         if not a.run:
-            print(f"   -> {merged}")
+            print(f"   -> {targets[0]}" + (f" 외 {len(files) - 1}개" if len(files) > 1 else ""))
+            if len(files) > 1:
+                print(f"   -> {merged}")
             if not a.no_compress:
                 print(f"   -> {comp}")
             continue

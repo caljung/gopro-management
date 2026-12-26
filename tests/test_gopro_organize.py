@@ -159,7 +159,6 @@ class OrganizeTest(unittest.TestCase):
             self.assertIn("이름 충돌", r.stdout)
             self.assertEqual([p.name for p in self.outputs("01_원본")], ["GX010001.MP4", "GX010001_2.MP4"])
         self.assertEqual([p.read_bytes() for p in self.outputs("01_원본")], [first, second])
-        self.assertEqual(len(self.outputs("02_합침")), 2)
         self.assertEqual(len(self.outputs("03_압축")), 2)
         after = snapshot(self.dst)
         self.assertEqual({k: after[k] for k in done}, done)
@@ -189,8 +188,23 @@ class OrganizeTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(self.outputs("01_원본")[0].stat().st_mode & 0o200)
 
+    def test_single_chapter_is_not_copied_twice(self):
+        self.video("GX010001.MP4")
+        r = self.cli("--run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.outputs("02_합침"), [])
+        self.assertAlmostEqual(g.duration(self.outputs("03_압축")[0]), 1, delta=0.3)
+
+    def test_timezone_decides_date(self):
+        self.video("GX010001.MP4")  # 2026-05-01 03:00 UTC
+        self.assertIn("2026-05-01_050000_0001", self.cli("--tz", "+2").stdout)
+        self.assertIn("2026-05-01_083000_0001", self.cli("--tz", "+5:30").stdout)
+        self.assertIn("2026-04-30_233000_0001", self.cli("--tz=-3:30").stdout)
+        self.assertNotEqual(self.cli("--tz", "서울").returncode, 0)
+
     def test_existing_broken_output_is_reported_not_overwritten(self):
         self.video("GX010001.MP4")
+        self.video("GX020001.MP4")
         self.assertEqual(self.cli("--run", "--no-compress").returncode, 0)
         merged, = self.outputs("02_합침")
         merged.write_bytes(b"broken")
